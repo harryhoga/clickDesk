@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ClickDeck · 咔嗒
+Comment=配置遥控器按键与原生听写
+Icon=io.github.ClickDeck
+Exec=clickdeck
+Terminal=false
+Categories=Settings;
+StartupWMClass=ClickDeck

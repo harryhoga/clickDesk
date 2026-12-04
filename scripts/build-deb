@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+cargo_bin=${CARGO:-cargo}
+"$cargo_bin" build --locked --release --manifest-path audio/Cargo.toml
+mkdir -p build dist
+stage=$(mktemp -d "$PWD/build/deb.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+lib="$stage/usr/lib/clickdeck"
+mkdir -p "$lib/qt" "$stage/DEBIAN"
+cp -r clickdeck "$lib/"
+find "$lib" -name __pycache__ -type d -prune -exec rm -r {} +
+python_bin=${QTPYTHON:-.venv/bin/python}
+"$python_bin" - "$lib/qt" <<'PY'
+from importlib.metadata import distribution
+from pathlib import Path
+import shutil
+import sys
+dest = Path(sys.argv[1])
+for name in ("PySide6-Essentials", "shiboken6"):
+    dist = distribution(name)
+    for rel in dist.files:
+        path = Path(rel)
+        if ".." in path.parts or "__pycache__" in path.parts:
+            continue
+        source = Path(dist.locate_file(rel))
+        if source.is_file():
+            target = dest / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+PY
+install -Dm755 audio/target/release/atvvoice "$lib/bin/clickdeck-audio"
+strip "$lib/bin/clickdeck-audio"
+install -Dm755 packaging/clickdeck "$stage/usr/bin/clickdeck"
+for unit in clickdeck.service clickdeck-audio.service; do
+    install -Dm644 "packaging/$unit" "$stage/usr/lib/systemd/user/$unit"
+done
+install -Dm644 packaging/io.github.ClickDeck.Bridge.service "$stage/usr/share/dbus-1/services/io.github.ClickDeck.Bridge.service"
+install -Dm644 packaging/io.github.ClickDeck.desktop "$stage/usr/share/applications/io.github.ClickDeck.desktop"
+install -Dm644 clickdeck/qml/clickdeck.svg "$stage/usr/share/icons/hicolor/scalable/apps/io.github.ClickDeck.svg"
+install -Dm644 audio/LICENSE "$stage/usr/share/doc/clickdeck/ATVVoice-LICENSE"
+install -Dm644 docs/第三方组件.md "$stage/usr/share/doc/clickdeck/第三方组件.md"
+for license in GPL-3 LGPL-3; do
+    install -Dm644 "/usr/share/common-licenses/$license" "$stage/usr/share/doc/clickdeck/$license"
+done
+install -Dm644 README.md "$stage/usr/share/doc/clickdeck/README.md"
+for page in 设备 按键 语音; do
+    install -Dm644 "docs/预览/$page.png" "$stage/usr/share/doc/clickdeck/docs/预览/$page.png"
+done
+arch=$(dpkg --print-architecture)
+version=0.4.1
+cat > "$stage/DEBIAN/control" <<CONTROL
+Package: clickdeck
+Version: $version
+Section: utils
+Priority: optional
+Architecture: $arch
+Maintainer: ClickDeck Contributors <clickdeck@localhost>
+Depends: python3 (>= 3.12), python3-dbus, python3-gi, python3-xlib, python3-evdev, libxi6, xinput, libpipewire-0.3-0, libdbus-1-3, bluez, pulseaudio-utils, fcitx5, fcitx5-modules, libegl1, libgl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-shape0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0, libfontconfig1
+Description: 咔嗒遥控器按键与听写设置
+ Python 事件桥、Qt Quick 设置界面和 ATVVoice 遥控器麦克风。
+CONTROL
+dpkg-deb -Zzstd -z5 --root-owner-group --build "$stage" "dist/clickdeck_${version}_${arch}.deb"

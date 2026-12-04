@@ -1,0 +1,12 @@
+#!/usr/bin/python3
+"""系统 Python 提供 D-Bus/X11 绑定，图形依赖仅在打开窗口时加载。"""
+import sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+
+root = Path(__file__).resolve().parents[1] / "lib/clickdeck"
+sys.path.insert(0, str(root))
+if not any(arg in sys.argv[1:] for arg in ("--daemon", "--audio", "--status", "--recover")):
+    sys.path.insert(0, str(root / "qt"))
+from clickdeck.__main__ import main
+sys.exit(main())

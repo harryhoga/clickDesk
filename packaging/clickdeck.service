@@ -1,0 +1,15 @@
+[Unit]
+Description=ClickDeck 遥控器事件桥
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Service]
+Type=dbus
+BusName=io.github.ClickDeck.Bridge
+ExecStart=/usr/bin/clickdeck --daemon
+ExecStopPost=/usr/bin/clickdeck --recover
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
