@@ -83,8 +83,20 @@ gh auth status --hostname github.com
 - 正式发布从干净的 `main` 分支开始。先提交要发布的改动。脚本会将该提交及版本标签推送到 `origin`，也会一并推送尚未上传的本地提交。
 - 正式发布使用 `gh release create` 创建草稿、`gh release upload` 上传附件、`gh api` 核对校验值，再用 `gh release edit` 公开。Git 仍需向 `origin` 推送的权限；HTTPS 推送如需使用同一个账号，可运行 `gh auth setup-git --hostname github.com`。仅试打包无需安装或登录 gh。
 - 在 Ubuntu 打包机上准备项目运行和编译依赖、Rust 工具链，以及装有 PySide6-Essentials 和 shiboken6 的 `.venv`。脚本运行 Python 单元测试和 Rust 音频测试；本地有隔离界面测试时也会运行，可通过 `XVFB` 指定 Xvfb 路径。
-- 试打包写入 `build/release-check/`，不会打标签或访问 GitHub 发布接口。正式安装包位于 `dist/`。发布说明从提交记录生成，GitHub 附件的大小和 SHA-256 校验通过后才会公开为最新正式版。
+- 试打包写入 `build/release-check/`，不会打标签或访问 GitHub 发布接口。正式安装包位于 `dist/`。GitHub 附件的大小和 SHA-256 校验通过后才会公开为最新正式版。
 - 上传中断可用同一版本号重跑，保留 `dist/` 中的原包。脚本会继续自己的草稿，遇到已有正式版、其他草稿或指向不同提交的同名标签时不会覆盖。
+
+### 哪些改动会出现在 Release 说明里
+
+有用户能感知的变化时，在提交信息的末尾另起一段写 `Release-Note:`，用一句话说明用户现在能做什么、哪个问题已修复，或安装方式有何变化。例如：
+
+```text
+调整设备页的连接状态判断
+
+Release-Note: 功能：遥控器配对密钥缺失时，设备页会提示如何重新配对。
+```
+
+分类可填「功能」「修复」「安装」，同一提交可以有多行尾注。重构、测试和发布工具维护通常不写；打包调整如果改变了用户的安装或升级体验，就写「安装」。提交标题不会自动进入 Release。发布前运行 `./scripts/release --notes-only 0.4.3` 即可预览。没有条目时，Release 仅保留下载、升级说明和校验值。
 
 ## 致谢
 

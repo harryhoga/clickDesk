@@ -113,6 +113,25 @@ def build(version, arch, out):
     return out / name
 
 
+def release_notes(tag, head):
+    """仅收录上个版本以来明确写给用户的 Git 提交尾注。"""
+    previous = subprocess.run(['git', 'describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*',
+                               '--exclude', tag, head], text=True, capture_output=True)
+    revisions = previous.stdout.strip() + '..' + head if previous.returncode == 0 else head
+    groups = {'功能': [], '修复': [], '安装': []}
+    lines = git('log', '--reverse', '--format=%(trailers:key=Release-Note,valueonly,unfold)', revisions)
+    for line in filter(str.strip, lines.splitlines()):
+        match = re.fullmatch(r'(功能|修复|安装)\s*[:：]\s*(.+)', line.strip())
+        if not match or not match[2].strip():
+            print(f'已跳过无法识别的 Release-Note：{line}。可另提交正确的尾注。', file=sys.stderr)
+            continue
+        category, note = match[1], match[2].strip()
+        if note not in groups[category]:
+            groups[category].append(note)
+    return ''.join(f'## {category}\n\n' + '\n'.join(f'- {note}' for note in notes) + '\n\n'
+                   for category, notes in groups.items() if notes)
+
+
 def publish(version, api, head, arch):
     tag = 'v' + version
     ref = 'refs/tags/' + tag
@@ -151,14 +170,11 @@ def publish(version, api, head, arch):
     if clean_head() != head:
         raise ValueError('打包过程中源码发生变化，未发布。')
     if not existing:
-        previous = subprocess.run(['git', 'describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*',
-                                   '--exclude', tag, head], text=True, capture_output=True)
-        revisions = previous.stdout.strip() + '..' + head if previous.returncode == 0 else head
-        notes = git('log', '--no-merges', '--format=- %s (%h)', revisions) or '本次更新安装包。'
+        notes = release_notes(tag, head)
         if not local and not remote_head:
             run('git', 'tag', '-a', tag, head, '-m', '咔嗒 ' + version)
         run('git', 'push', '--atomic', 'origin', head + ':refs/heads/main', *([] if remote_head else [ref]))
-        body = (f'## 本版更新\n\n{notes}\n\n## 安装\n\n下载 `{file.name}`。升级前请从托盘退出咔嗒，'
+        body = (f'{notes}## 下载与升级\n\n下载 `{file.name}`。升级前请从托盘退出咔嗒，'
                 f'安装后重新打开。\n\nSHA-256：`{sha}`\n\n{marker}{size} {sha} -->')
         api.create(tag, head, '咔嗒 ' + version, body)
     if asset and asset['state'] == 'starter' and asset['size'] == 0:
@@ -182,12 +198,17 @@ def publish(version, api, head, arch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('version', help='稳定版本号，例如 0.4.3 或 v0.4.3')
-    parser.add_argument('--check', action='store_true', help='仅测试和试打包，不访问 GitHub 或创建标签')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--notes-only', action='store_true', help='仅预览当前提交的用户更新说明，不打包或发布')
+    mode.add_argument('--check', action='store_true', help='仅测试和试打包，不访问 GitHub 或创建标签')
     args = parser.parse_args()
     version = args.version.removeprefix('v')
     if not re.fullmatch(VERSION, version):
         parser.error('请输入三段数字版本号，例如 0.4.3。')
     os.chdir(ROOT)
+    if args.notes_only:
+        print(release_notes('v' + version, git('rev-parse', 'HEAD')).rstrip() or '没有面向用户的更新条目。')
+        return
     arch = run('dpkg', '--print-architecture', capture=True)
     if args.check:
         print('试打包完成：', build(version, arch, ROOT / 'build/release-check'))

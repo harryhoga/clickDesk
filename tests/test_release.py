@@ -111,6 +111,40 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(len(self.api.row['assets']), 1)
         self.assertEqual(self.builder.call_count, 1)
 
+    def test_release_notes_include_only_explicit_user_changes(self):
+        def commit(subject, *notes):
+            self.go('commit', '--allow-empty', '-qm', subject, '-m', '\n'.join(notes))
+        commit('旧版本提交', 'Release-Note: 修复：已发布的修复')
+        self.go('tag', 'v1.2.2')
+        commit('内部调整', 'Signed-off-by: Example <test@example.invalid>')
+        commit('底层实现细节', 'Release-Note: 修复：恢复设备连接后可以继续听写。',
+               'Release-Note: 功能：设备页显示配对提示。')
+        commit('打包细节', 'Release-Note: 安装：升级时会保留原有配置。',
+               'Release-Note: 功能：设备页显示配对提示。')
+        self.head = release.clean_head()
+        expected = ('## 功能\n\n- 设备页显示配对提示。\n\n## 修复\n\n- 恢复设备连接后可以继续听写。'
+                    '\n\n## 安装\n\n- 升级时会保留原有配置。\n\n')
+        self.assertEqual(release.release_notes('v1.2.3', self.head), expected)
+        self.publish()
+        self.assertTrue(self.api.row['body'].startswith(expected))
+        self.assertNotIn('底层实现细节', self.api.row['body'])
+
+    def test_maintenance_only_keeps_download_instructions(self):
+        self.assertEqual(release.release_notes('v1.2.3', self.head), '')
+        self.publish()
+        body = self.api.row['body']
+        self.assertIn('clickdeck_1.2.3_amd64.deb', body)
+        self.assertIn('SHA-256', body)
+        self.assertNotIn('用于验证的提交', body)
+        self.assertNotIn('本版更新', body)
+
+    def test_unknown_category_does_not_leak_into_notes(self):
+        self.go('commit', '--allow-empty', '-qm', '更新', '-m', 'Release-Note: 其他：更新')
+        self.head = release.clean_head()
+        with patch('sys.stderr') as warning:
+            self.assertEqual(release.release_notes('v1.2.3', self.head), '')
+        self.assertTrue(warning.write.called)
+
     def test_build_failure_creates_no_tag(self):
         self.builder.side_effect = ValueError('测试失败')
         with self.assertRaisesRegex(ValueError, '测试失败'):
