@@ -1,0 +1,197 @@
+#!/usr/bin/python3
+"""测试、打包并发布咔嗒的稳定版本。"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+import requests
+
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
+
+
+def run(*args, capture=False, **kwargs):
+    result = subprocess.run(args, check=True, stdout=subprocess.PIPE if capture else None,
+                            text=True, **kwargs)
+    return result.stdout.strip() if capture else None
+
+
+def git(*args):
+    return run('git', *args, capture=True)
+
+
+def clean_head():
+    if git('branch', '--show-current') != 'main' or git('status', '--porcelain', '-uall'):
+        raise ValueError('请在 main 分支提交要发布的改动，或先收起未完成的改动。')
+    return git('rev-parse', 'HEAD')
+
+
+def github_repo(url):
+    m = re.fullmatch(r'(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)'
+                     r'([\w.-]+/[\w.-]+?)(?:\.git)?/?', url, re.ASCII)
+    if not m:
+        raise ValueError('origin 必须指向 github.com 上的仓库。')
+    return m[1]
+
+
+class GitHub:
+    def __init__(self, repo):
+        token = os.getenv('GH_TOKEN') or os.getenv('GITHUB_TOKEN')
+        if not token:
+            cred = subprocess.run(
+                ['git', 'credential', 'fill'], input=f'protocol=https\nhost=github.com\npath={repo}.git\n\n',
+                capture_output=True, text=True, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
+            token = dict(line.split('=', 1) for line in cred.stdout.splitlines() if '=' in line).get('password')
+        if not token:
+            raise ValueError('未找到发布凭据。配置 Git 的 GitHub HTTPS 凭据，或设置有仓库内容写权限的 GH_TOKEN。')
+        self.s = requests.Session()
+        self.s.headers.update(Authorization='Bearer ' + token, Accept='application/vnd.github+json')
+        self.base = 'https://api.github.com/repos/' + repo + '/releases'
+
+    def api(self, method, path='', **kwargs):
+        url = path if path.startswith('https://uploads.github.com/') else self.base + path
+        r = self.s.request(method, url, timeout=(15, 180), **kwargs)
+        r.raise_for_status()
+        return r.json() if r.content else None
+
+    def find(self, tag):
+        page = 1
+        while True:
+            rows = self.api('GET', params={'per_page': 100, 'page': page})
+            for row in rows:
+                if row['tag_name'] == tag:
+                    return row
+            if len(rows) < 100:
+                return None
+            page += 1
+
+
+def digest(file):
+    with file.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def build(version, arch, out):
+    env = os.environ.copy()
+    if 'CARGO' not in env and shutil.which('cargo-1.91') and shutil.which('rustc-1.91'):
+        env['CARGO'] = 'cargo-1.91'
+        env.setdefault('RUSTC', 'rustc-1.91')
+    run('/usr/bin/python3', '-m', 'unittest', 'discover', '-s', 'tests', env=env)
+    run(env.get('CARGO', 'cargo'), 'test', '--locked', '--release', '--manifest-path', 'audio/Cargo.toml', env=env)
+    if Path('tests/session.sh').exists():
+        if 'XVFB' not in env and (ROOT / 'build/xserver/usr/bin/Xvfb').is_file():
+            env['XVFB'] = str(ROOT / 'build/xserver/usr/bin/Xvfb')
+        run('tests/session.sh', env=env)
+    name = f'clickdeck_{version}_{arch}.deb'
+    out.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out) as stage:
+        run('scripts/build-deb', version, env={**env, 'CLICKDECK_DIST': stage})
+        pkg = Path(stage) / name
+        for key, expected in [('Package', 'clickdeck'), ('Version', version), ('Architecture', arch)]:
+            if run('dpkg-deb', '-f', pkg, key, capture=True) != expected:
+                raise ValueError(f'安装包 {key} 与发布信息不一致。')
+        pkg.replace(out / name)
+    return out / name
+
+
+def publish(version, api, head, arch):
+    tag = 'v' + version
+    ref = 'refs/tags/' + tag
+    existing = api.find(tag)
+    if existing and not existing['draft']:
+        print('此版本已公开，保持原样：', existing['html_url'])
+        return
+    marker = f'<!-- clickdeck-release {head} '
+    meta = re.search(re.escape(marker) + r'(\d+) ([a-f0-9]{64}) -->', (existing or {}).get('body') or '')
+    if existing and not meta:
+        raise ValueError('已有其他草稿，或草稿来自不同的提交。保留原样，请检查 GitHub。')
+    refs = dict(line.split()[::-1] for line in git('ls-remote', 'origin', ref, ref + '^{}').splitlines())
+    remote_head = refs.get(ref + '^{}', refs.get(ref))
+    if remote_head and remote_head != head:
+        raise ValueError(f'远端 {tag} 指向其他提交，已停止。')
+    if existing and not remote_head:
+        raise ValueError('发布草稿的远端标签已被移除，请先检查。')
+    local = git('tag', '--list', tag)
+    if local and git('rev-parse', ref + '^{commit}') != head:
+        raise ValueError(f'本地 {tag} 指向其他提交，已停止。')
+
+    out = ROOT / 'dist'
+    file = out / f'clickdeck_{version}_{arch}.deb'
+    asset = next((a for a in (existing or {}).get('assets', []) if a['name'] == file.name), None)
+    if meta:
+        size, sha = int(meta[1]), meta[2]
+        if not asset or asset['state'] != 'uploaded':
+            if not file.exists():
+                build(version, arch, out)
+            if file.stat().st_size != size or digest(file) != sha:
+                raise ValueError('本地安装包与草稿校验值不同，请找回原包；草稿保持原样。')
+    else:
+        build(version, arch, out)
+        size, sha = file.stat().st_size, digest(file)
+
+    if clean_head() != head:
+        raise ValueError('打包过程中源码发生变化，未发布。')
+    if not existing:
+        previous = subprocess.run(['git', 'describe', '--tags', '--abbrev=0', '--match', 'v[0-9]*',
+                                   '--exclude', tag, head], text=True, capture_output=True)
+        revisions = previous.stdout.strip() + '..' + head if previous.returncode == 0 else head
+        notes = git('log', '--no-merges', '--format=- %s (%h)', revisions) or '本次更新安装包。'
+        if not local and not remote_head:
+            run('git', 'tag', '-a', tag, head, '-m', '咔嗒 ' + version)
+        run('git', 'push', '--atomic', 'origin', head + ':refs/heads/main', *([] if remote_head else [ref]))
+        body = (f'## 本版更新\n\n{notes}\n\n## 安装\n\n下载 `{file.name}`。升级前请从托盘退出咔嗒，'
+                f'安装后重新打开。\n\nSHA-256：`{sha}`\n\n{marker}{size} {sha} -->')
+        existing = api.api('POST', json={'tag_name': tag, 'target_commitish': head, 'name': '咔嗒 ' + version,
+                                         'body': body, 'draft': True, 'prerelease': False})
+    path = '/' + str(existing['id'])
+    if asset and asset['state'] == 'starter' and asset['size'] == 0:
+        api.api('DELETE', '/assets/' + str(asset['id']))
+        asset = None
+    if not asset:
+        upload = existing['upload_url'].split('{')[0]
+        if not upload.startswith('https://uploads.github.com/'):
+            raise ValueError('上传地址不是 GitHub，已停止。')
+        with file.open('rb') as f:
+            asset = api.api('POST', upload, params={'name': file.name}, data=f,
+                            headers={'Content-Type': 'application/vnd.debian.binary-package'})
+    if (asset['state'], asset['name'], asset['size'], asset.get('digest')) != (
+            'uploaded', file.name, size, 'sha256:' + sha):
+        raise ValueError('GitHub 附件与本地校验值不符，保留草稿，不公开。')
+    released = api.api('PATCH', path, json={'draft': False, 'make_latest': 'true'})
+    if released['draft'] or released['tag_name'] != tag:
+        raise ValueError('GitHub 未确认发布，请检查草稿。')
+    print('发布成功：', released['html_url'])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('version', help='稳定版本号，例如 0.4.3 或 v0.4.3')
+    parser.add_argument('--check', action='store_true', help='仅测试和试打包，不访问 GitHub 或创建标签')
+    args = parser.parse_args()
+    version = args.version.removeprefix('v')
+    if not re.fullmatch(VERSION, version):
+        parser.error('请输入三段数字版本号，例如 0.4.3。')
+    os.chdir(ROOT)
+    arch = run('dpkg', '--print-architecture', capture=True)
+    if args.check:
+        print('试打包完成：', build(version, arch, ROOT / 'build/release-check'))
+        return
+    head = clean_head()
+    repo = github_repo(git('remote', 'get-url', 'origin'))
+    if [github_repo(url) for url in git('remote', 'get-url', '--all', '--push', 'origin').splitlines()] != [repo]:
+        raise ValueError('origin 的读取和推送仓库不一致，已停止。')
+    publish(version, GitHub(repo), head, arch)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError, requests.RequestException) as exc:
+        sys.exit(f'发布停止：{exc}')

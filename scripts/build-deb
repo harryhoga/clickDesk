@@ -1,14 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# 发布时显式传入版本；在版本标签对应的提交上也可以直接打包。
+version=${1:-$(git describe --tags --exact-match --match 'v[0-9]*' 2>/dev/null || true)}
+version=${version#v}
+if [[ $# -gt 1 || ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "用法：scripts/build-deb <主版本.次版本.修订号>" >&2
+    exit 2
+fi
 cargo_bin=${CARGO:-cargo}
 "$cargo_bin" build --locked --release --manifest-path audio/Cargo.toml
-mkdir -p build dist
+out=${CLICKDECK_DIST:-dist}
+mkdir -p build "$out"
 stage=$(mktemp -d "$PWD/build/deb.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 lib="$stage/usr/lib/clickdeck"
 mkdir -p "$lib/qt" "$stage/DEBIAN"
-cp -r clickdeck "$lib/"
+# 在仓库中按 Git 的文件清单打包，以免将忽略的本机日志带入公开附件。
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git ls-files --cached --others --exclude-standard -z -- clickdeck |
+        tar -cf - --null -T - | tar -xf - -C "$lib"
+else
+    cp -r clickdeck "$lib/"
+fi
 find "$lib" -name __pycache__ -type d -prune -exec rm -r {} +
 python_bin=${QTPYTHON:-.venv/bin/python}
 "$python_bin" - "$lib/qt" <<'PY'
@@ -48,7 +62,6 @@ for page in 设备 按键 语音; do
     install -Dm644 "docs/预览/$page.png" "$stage/usr/share/doc/clickdeck/docs/预览/$page.png"
 done
 arch=$(dpkg --print-architecture)
-version=0.4.2
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: clickdeck
 Version: $version
@@ -60,4 +73,4 @@ Depends: python3 (>= 3.12), python3-dbus, python3-gi, python3-xlib, python3-evde
 Description: 咔嗒遥控器按键与听写设置
  Python 事件桥、Qt Quick 设置界面和 ATVVoice 遥控器麦克风。
 CONTROL
-dpkg-deb -Zzstd -z5 --root-owner-group --build "$stage" "dist/clickdeck_${version}_${arch}.deb"
+dpkg-deb -Zzstd -z5 --root-owner-group --build "$stage" "$out/clickdeck_${version}_${arch}.deb"

@@ -20,7 +20,8 @@
 1. 从 [GitHub Releases](https://github.com/harryhoga/clickDesk/releases/latest) 下载 amd64 的 `.deb` 安装包。在安装包所在目录打开终端，执行下面的命令。安装后从应用菜单打开 **ClickDeck · 咔嗒**，也可以在终端运行 `clickdeck`。
 
    ```bash
-   sudo apt install ./clickdeck_0.4.2_amd64.deb
+   # 在只含本次下载的一个咔嗒安装包的目录中执行
+   sudo apt install ./clickdeck_*_amd64.deb
    ```
 
 2. 在「设备」页打开「蓝牙设置」。首次配对时同时按住遥控器的**返回键和主页键**，等指示灯闪烁后在系统蓝牙列表中完成配对。
@@ -61,6 +62,21 @@
 - **查看环境**：运行 `clickdeck --status` 可检查设备、音频服务、输入法和咔嗒后台状态。
 
 卸载前可在语音页恢复原麦克风，在设备页关闭登录自启，然后从托盘退出并运行 `sudo apt remove clickdeck`。用户配置默认保存在 `~/.config/clickdeck/`；设置了 `XDG_CONFIG_HOME` 时使用该目录下的 `clickdeck/`。卸载软件包会保留这些配置。
+
+## 维护者发布版本
+
+在已配置打包环境的仓库根目录运行以下命令。以 `0.4.3` 为例，每次发布只需更换版本号。
+
+```bash
+./scripts/release --check 0.4.3   # 可选，仅运行测试和试打包
+./scripts/release 0.4.3           # 正式发布
+```
+
+- 正式发布从干净的 `main` 分支开始。先提交要发布的改动。脚本会将该提交及版本标签推送到 `origin`，也会一并推送尚未上传的本地提交。
+- 需要能向仓库推送的 Git 凭据和 GitHub 内容写权限。发布接口默认复用 Git 的 HTTPS 凭据，也可读取 `GH_TOKEN` 或 `GITHUB_TOKEN`。使用 SSH 推送时，发布接口仍需上述凭据之一。无需安装 `gh`。
+- 在 Ubuntu 打包机上准备系统 Python 的 `requests`、项目运行和编译依赖、Rust 工具链，以及装有 PySide6-Essentials 和 shiboken6 的 `.venv`。脚本运行 Python 单元测试和 Rust 音频测试；本地有隔离界面测试时也会运行，可通过 `XVFB` 指定 Xvfb 路径。
+- 试打包写入 `build/release-check/`，不会打标签或访问 GitHub 发布接口。正式安装包位于 `dist/`。发布说明从提交记录生成，GitHub 附件的大小和 SHA-256 校验通过后才会公开为最新正式版。
+- 上传中断可用同一版本号重跑，保留 `dist/` 中的原包。脚本会继续自己的草稿，遇到已有正式版、其他草稿或指向不同提交的同名标签时不会覆盖。
 
 ## 致谢
 
