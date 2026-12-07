@@ -2,6 +2,7 @@
 """测试、打包并发布咔嗒的稳定版本。"""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -10,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 
-import requests
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,34 +43,46 @@ def github_repo(url):
 
 class GitHub:
     def __init__(self, repo):
-        token = os.getenv('GH_TOKEN') or os.getenv('GITHUB_TOKEN')
-        if not token:
-            cred = subprocess.run(
-                ['git', 'credential', 'fill'], input=f'protocol=https\nhost=github.com\npath={repo}.git\n\n',
-                capture_output=True, text=True, env={**os.environ, 'GIT_TERMINAL_PROMPT': '0'})
-            token = dict(line.split('=', 1) for line in cred.stdout.splitlines() if '=' in line).get('password')
-        if not token:
-            raise ValueError('未找到发布凭据。配置 Git 的 GitHub HTTPS 凭据，或设置有仓库内容写权限的 GH_TOKEN。')
-        self.s = requests.Session()
-        self.s.headers.update(Authorization='Bearer ' + token, Accept='application/vnd.github+json')
-        self.base = 'https://api.github.com/repos/' + repo + '/releases'
+        self.repo = repo
+        if not shutil.which('gh'):
+            raise ValueError('未安装 GitHub CLI。在 Ubuntu 执行 sudo apt install gh，然后运行 gh auth login。')
+        auth = subprocess.run(['gh', 'auth', 'status', '--hostname', 'github.com'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if auth.returncode:
+            raise ValueError('GitHub CLI 登录检查失败。请检查网络并运行 gh auth status --hostname github.com；'
+                             '尚未登录时运行 gh auth login --hostname github.com --git-protocol https --web。')
 
-    def api(self, method, path='', **kwargs):
-        url = path if path.startswith('https://uploads.github.com/') else self.base + path
-        r = self.s.request(method, url, timeout=(15, 180), **kwargs)
-        r.raise_for_status()
-        return r.json() if r.content else None
+    def release(self, command, *args, **kwargs):
+        return run('gh', 'release', command, *args, '--repo', 'github.com/' + self.repo, **kwargs)
+
+    def query(self, path, *args):
+        return run('gh', 'api', '--hostname', 'github.com', f'repos/{self.repo}/releases{path}',
+                   *args, capture=True)
 
     def find(self, tag):
+        # 列表包含当前账号可见的草稿；仓库访问失败必须中止，不能当作版本不存在。
         page = 1
         while True:
-            rows = self.api('GET', params={'per_page': 100, 'page': page})
+            rows = json.loads(self.query(f'?per_page=100&page={page}'))
             for row in rows:
                 if row['tag_name'] == tag:
                     return row
             if len(rows) < 100:
                 return None
             page += 1
+
+    def create(self, tag, head, title, body):
+        self.release('create', tag, '--verify-tag', '--draft', '--target', head,
+                     '--title', title, '--notes-file', '-', input=body)
+
+    def upload(self, tag, file):
+        self.release('upload', tag, file)
+
+    def delete_incomplete(self, asset_id):
+        self.query(f'/assets/{asset_id}', '--method', 'DELETE')
+
+    def publish_draft(self, tag):
+        self.release('edit', tag, '--draft=false', '--latest')
 
 
 def digest(file):
@@ -148,24 +160,21 @@ def publish(version, api, head, arch):
         run('git', 'push', '--atomic', 'origin', head + ':refs/heads/main', *([] if remote_head else [ref]))
         body = (f'## 本版更新\n\n{notes}\n\n## 安装\n\n下载 `{file.name}`。升级前请从托盘退出咔嗒，'
                 f'安装后重新打开。\n\nSHA-256：`{sha}`\n\n{marker}{size} {sha} -->')
-        existing = api.api('POST', json={'tag_name': tag, 'target_commitish': head, 'name': '咔嗒 ' + version,
-                                         'body': body, 'draft': True, 'prerelease': False})
-    path = '/' + str(existing['id'])
+        api.create(tag, head, '咔嗒 ' + version, body)
     if asset and asset['state'] == 'starter' and asset['size'] == 0:
-        api.api('DELETE', '/assets/' + str(asset['id']))
+        api.delete_incomplete(asset['id'])
         asset = None
     if not asset:
-        upload = existing['upload_url'].split('{')[0]
-        if not upload.startswith('https://uploads.github.com/'):
-            raise ValueError('上传地址不是 GitHub，已停止。')
-        with file.open('rb') as f:
-            asset = api.api('POST', upload, params={'name': file.name}, data=f,
-                            headers={'Content-Type': 'application/vnd.debian.binary-package'})
-    if (asset['state'], asset['name'], asset['size'], asset.get('digest')) != (
+        api.upload(tag, file)
+        # Ubuntu 自带的旧版 gh release view 不一定输出 digest，gh api 会保留该字段。
+        row = api.find(tag)
+        asset = next((a for a in (row or {}).get('assets', []) if a['name'] == file.name), None)
+    if not asset or (asset['state'], asset['name'], asset['size'], asset.get('digest')) != (
             'uploaded', file.name, size, 'sha256:' + sha):
         raise ValueError('GitHub 附件与本地校验值不符，保留草稿，不公开。')
-    released = api.api('PATCH', path, json={'draft': False, 'make_latest': 'true'})
-    if released['draft'] or released['tag_name'] != tag:
+    api.publish_draft(tag)
+    released = api.find(tag)
+    if not released or released['draft'] or released['tag_name'] != tag:
         raise ValueError('GitHub 未确认发布，请检查草稿。')
     print('发布成功：', released['html_url'])
 
@@ -193,5 +202,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (ValueError, OSError, subprocess.CalledProcessError, requests.RequestException) as exc:
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         sys.exit(f'发布停止：{exc}')

@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -15,32 +16,43 @@ release = module_from_spec(spec_from_loader(loader.name, loader))
 loader.exec_module(release)
 
 
-class FakeGitHub:
+class FakeGitHub(release.GitHub):
+    """运行真实命令组装逻辑，仅替换 gh 子进程。"""
     def __init__(self):
+        self.repo = 'test/project'
         self.row = None
         self.corrupt = False
         self.interrupt = False
+        self.calls = []
 
-    def find(self, tag):
-        return self.row
-
-    def api(self, method, path='', **kw):
-        if method == 'POST' and not path:
-            self.row = dict(kw['json'], id=1, upload_url='https://uploads.github.com/test',
+    def cli(self, *args, **kw):
+        self.calls.append(args)
+        if args[:4] == ('gh', 'api', '--hostname', 'github.com'):
+            if args[4] == 'repos/test/project/releases?per_page=100&page=1':
+                return json.dumps([self.row] if self.row else [])
+            if args[4:] == ('repos/test/project/releases/assets/2', '--method', 'DELETE'):
+                self.row['assets'] = []
+                return ''
+        if args[:2] != ('gh', 'release') or args[-2:] != ('--repo', 'github.com/test/project'):
+            raise AssertionError(args)
+        command, tag = args[2:4]
+        options = args[4:-2]
+        if command == 'create':
+            assert options[:3] == ('--verify-tag', '--draft', '--target')
+            assert options[4:] == ('--title', '咔嗒 1.2.3', '--notes-file', '-')
+            self.row = dict(tag_name=tag, body=kw['input'], id=1, draft=True,
                             html_url='测试仓库', assets=[])
-            return self.row
-        if method == 'POST':
+        elif command == 'upload' and len(options) == 1:
             if self.interrupt:
                 raise ConnectionError('模拟网络中断')
-            content = kw['data'].read()
-            asset = dict(id=2, name=kw['params']['name'], size=len(content), state='uploaded',
-                         digest='sha256:' + ('错误校验值' if self.corrupt else hashlib.sha256(content).hexdigest()))
-            self.row['assets'].append(asset)
-            return asset
-        if method == 'PATCH' and path == '/1':
-            self.row.update(kw['json'])
-            return self.row
-        raise AssertionError((method, path))
+            file = Path(options[0])
+            content = file.read_bytes()
+            self.row['assets'].append(dict(id=2, name=file.name, size=len(content), state='uploaded',
+                digest='sha256:' + ('错误校验值' if self.corrupt else hashlib.sha256(content).hexdigest())))
+        elif command == 'edit' and options == ('--draft=false', '--latest'):
+            self.row['draft'] = False
+        else:
+            raise AssertionError(args)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -68,6 +80,9 @@ class ReleaseTests(unittest.TestCase):
         self.builder = stack.enter_context(patch.object(release, 'build', side_effect=self.build))
         self.head = release.clean_head()
         self.api = FakeGitHub()
+        original_run = release.run
+        stack.enter_context(patch.object(release, 'run', side_effect=lambda cmd, *args, **kw:
+            (self.api.cli if cmd == 'gh' else original_run)(cmd, *args, **kw)))
 
     @staticmethod
     def go(*args):
@@ -125,3 +140,23 @@ class ReleaseTests(unittest.TestCase):
         Path('未完成').touch()
         with self.assertRaisesRegex(ValueError, '收起'):
             release.clean_head()
+
+    def test_incomplete_asset_retry(self):
+        self.api.interrupt = True
+        with self.assertRaises(ConnectionError):
+            self.publish()
+        self.api.row['assets'] = [dict(id=2, name='clickdeck_1.2.3_amd64.deb', state='starter', size=0)]
+        self.api.interrupt = False
+        self.publish()
+        self.assertFalse(self.api.row['draft'])
+        self.assertEqual(len(self.api.row['assets']), 1)
+
+    def test_missing_cli_or_login(self):
+        with patch.object(release.shutil, 'which', return_value=None):
+            with self.assertRaisesRegex(ValueError, 'sudo apt install gh'):
+                release.GitHub('test/project')
+        with patch.object(release.shutil, 'which', return_value='/usr/bin/gh'), patch.object(
+                subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)) as gh:
+            with self.assertRaisesRegex(ValueError, 'gh auth login'):
+                release.GitHub('test/project')
+            self.assertEqual(gh.call_args.args[0], ['gh', 'auth', 'status', '--hostname', 'github.com'])
