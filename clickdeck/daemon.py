@@ -12,6 +12,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 from .core import Hold, atomic, chord, config_dir, read
+from .pairing import PairingMonitor
 from .native_settings import NativeLearn, NativeSettings
 from .recovery import ledger, record, recover_keys
 from .platform import (ATV, ATV_PATH, NAME, PATH, UNIT, Keyboard, audio, devices,
@@ -61,6 +62,7 @@ class Bridge(dbus.service.Object):
                 bus_name="org.freedesktop.login1", path="/org/freedesktop/login1")
         except dbus.DBusException:
             pass
+        self.pairing = PairingMonitor(self.Changed)
         self.refresh()
         if self.autostart and self.cfg.get("managed_audio") and not self.sources:
             if unit("is-active", "atvvoice", False) not in ("active", "activating"):
@@ -109,6 +111,7 @@ class Bridge(dbus.service.Object):
         except (OSError, dbus.DBusException):
             self.remotes = {}
             self.bluez_ok = False
+        self.pairing.configure(self.address, self.remotes.get(self.address, {}))
         self.native.refresh()
         self.sources = audio(self.bus)
         name, info = self.target()
@@ -212,7 +215,7 @@ class Bridge(dbus.service.Object):
     @dbus.service.method(NAME, in_signature="", out_signature="s")
     def Snapshot(self):
         _, info = self.target()
-        return json.dumps(dict(nativeGesturesOnly=True, bluez_ok=self.bluez_ok, devices=[dict(id=k, **v) for k, v in self.remotes.items()],
+        return json.dumps(dict(nativeGesturesOnly=True, pairingStatus=self.pairing.state, bluez_ok=self.bluez_ok, devices=[dict(id=k, **v) for k, v in self.remotes.items()],
                                canRestoreSource=bool(self.cfg.get("source_restore")), selected=self.address, profile=self.profile, mapping=self.native.describe(), learning=bool(self.learner),
                                learnKey=self.learn_key, learnMessage=self.learn_message,
                                learnRequest=self.learn_request, learnSucceeded=self.learn_succeeded,
@@ -400,6 +403,7 @@ def main():
     try:
         loop.run()
     finally:
+        service.pairing.close()
         service.native.stop()
         service.cancel_hold()
 

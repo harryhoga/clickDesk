@@ -42,7 +42,8 @@ def devices():
     objects = dbus.Interface(bus.get_object("org.bluez", "/"),
                              "org.freedesktop.DBus.ObjectManager").GetManagedObjects()
     return {str(d["Address"]).upper(): {"name": str(d.get("Alias", d["Address"])),
-            "connected": bool(d.get("Connected")),
+            "connected": bool(d.get("Connected")), "resolved": bool(d.get("ServicesResolved")),
+            "adapter": str(d.get("Adapter", "")),
             "battery": int(obj.get("org.bluez.Battery1", {}).get("Percentage", -1))}
             for obj in objects.values() if (d := obj.get("org.bluez.Device1")) and d.get("Paired")
             and "chromecast" in (str(d.get("Name", "")) + str(d.get("Alias", ""))).lower()}

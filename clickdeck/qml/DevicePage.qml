@@ -81,6 +81,22 @@ ColumnLayout {
         text: device.state.bluez_ok === false ? "无法读取系统蓝牙服务，请打开蓝牙设置后重新检查。" :
               "按住遥控器的返回键和主页键，等指示灯闪烁后，在蓝牙设置中配对。"
     }
+    Panel {
+        objectName: "pairingWarning"
+        visible: !!app.current.id && device.state.pairingStatus === "key_missing"
+        heading: "配对密钥缺失，请重新配对"
+        Label {
+            Layout.fillWidth: true; wrapMode: Text.Wrap
+            text: "蓝牙多次报告这只遥控器缺少配对密钥。在蓝牙设置中移除「" + (app.current.name || "遥控器") +
+                  "」，然后同时按住返回键和主页键，等指示灯慢闪后重新配对。咔嗒会保留你的按键方案。"
+        }
+        PageButton { text: "打开蓝牙设置"; onClicked: controller.launch("bluetooth") }
+    }
+    Label {
+        visible: !!app.current.id && !app.current.connected && device.state.pairingStatus === "unavailable"
+        Layout.fillWidth: true; wrapMode: Text.Wrap
+        text: "暂时无法读取蓝牙加密状态，无法判断断连原因。可以先在蓝牙设置中尝试连接。"
+    }
     GridLayout {
         Layout.fillWidth: true; columns: device.compact ? 1 : 3; columnSpacing: 12; rowSpacing: 8
         DeviceTile { title: "按键映射"; iconName: "keys"; action: "配置按键"; detail: app.mappingStatus

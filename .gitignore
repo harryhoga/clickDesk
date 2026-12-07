@@ -1,0 +1,27 @@
+# 本机开发环境和包含本机路径的交接笔记
+/.venv/
+/AGENTS.md
+
+# Python 字节码和测试缓存
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.coverage
+.coverage.*
+
+# 打包工作目录、安装包和 Rust 编译产物
+/build/
+/dist/
+/audio/target/
+*.deb
+
+# 本地诊断日志和编辑器临时文件
+*.log
+*~
+*.swp
+*.swo
+docs/*.md
+!docs/第三方组件.md
+/tests/*
+!/tests/test_pairing.py

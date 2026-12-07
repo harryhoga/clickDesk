@@ -48,7 +48,7 @@ for page in 设备 按键 语音; do
     install -Dm644 "docs/预览/$page.png" "$stage/usr/share/doc/clickdeck/docs/预览/$page.png"
 done
 arch=$(dpkg --print-architecture)
-version=0.4.1
+version=0.4.2
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: clickdeck
 Version: $version
