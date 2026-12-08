@@ -38,8 +38,8 @@ pub(crate) fn parse_caps_resp_payload(data: &[u8]) -> Option<Capabilities> {
 /// ATVV v1.0 protocol implementation.
 ///
 /// Supports Push-to-Talk (PTT) and Hold-to-Talk (HTT) interaction models
-/// in addition to the v0.4 OnRequest model. Audio frames are headerless —
-/// decoder state persists across frames and resets only via AUDIO_SYNC.
+/// in addition to the v0.4 OnRequest model. Audio frames are headerless.
+/// 同一轮录音的各帧共用解码状态，收到 AUDIO_SYNC 时以遥控器为准。
 pub struct ProtocolV10 {
     pub(crate) selected_codec: Option<Codec>,
     pub(crate) interaction_model: InteractionModel,
@@ -158,6 +158,15 @@ impl Protocol for ProtocolV10 {
         Ok(codec)
     }
 
+    fn begin_hold(&mut self, codec: Codec) {
+        // 新录音未提供同步值时，从初始状态解码；帧长只用于校验音频数据。
+        if self.interaction_model == InteractionModel::HoldToTalk
+            && self.selected_codec == Some(codec)
+        {
+            self.decoder.reset(0, 0);
+        }
+    }
+
     fn decode_audio(&mut self, data: &[u8]) -> Option<AudioFrame> {
         let expected = self.audio_frame_size.0 as usize;
         // G9N9N on this host advertises 247 but sends 128-byte notifications.
@@ -168,8 +177,6 @@ impl Protocol for ProtocolV10 {
             return None;
         }
 
-        // v1.0: headerless frames. Decoder state persists across frames,
-        // reset only via AUDIO_SYNC.
         let samples = self.decoder.decode_bytes(data);
         let seq = self.frame_seq;
         self.frame_seq = self.frame_seq.wrapping_add(1);
@@ -364,6 +371,22 @@ mod tests {
         assert_eq!(p.decoder.predictor(), 500);
         assert_eq!(p.decoder.step_index(), 30);
         assert_eq!(p.frame_seq, 42);
+    }
+
+    #[test]
+    fn hold_reset_requires_matching_mode_and_codec() {
+        let mut protocol = ProtocolV10::new();
+        protocol.selected_codec = Some(Codec::Adpcm16kHz);
+        for (mode, codec) in [
+            (InteractionModel::PressToTalk, Codec::Adpcm16kHz),
+            (InteractionModel::HoldToTalk, Codec::Adpcm8kHz),
+        ] {
+            protocol.interaction_model = mode;
+            protocol.decoder.reset(500, 30);
+            protocol.begin_hold(codec);
+            assert_eq!(protocol.decoder.predictor(), 500);
+            assert_eq!(protocol.decoder.step_index(), 30);
+        }
     }
 
     #[test]

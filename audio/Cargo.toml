@@ -10,6 +10,7 @@ default = ["dbus"]
 dbus = ["dep:zbus"]
 
 [dependencies]
+serde_json = "1"
 bluer = { version = "0.17", features = ["bluetoothd"] }
 pipewire = { version = "0.9", features = ["v0_3_49"] }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "signal", "time"] }
@@ -29,7 +30,7 @@ tokio-stream = "0.1"
 [package.metadata.deb]
 section = "sound"
 copyright = "2026 atvvoice contributors"
-depends = "libpipewire-0.3-0, libdbus-1-3, bluez"
+depends = "libspeexdsp1, libpipewire-0.3-0, libdbus-1-3, bluez"
 assets = [
     ["target/release/atvvoice", "usr/bin/", "755"],
     ["dist/atvvoice.service", "usr/lib/systemd/user/", "644"],
@@ -42,6 +43,7 @@ assets = [
 ]
 
 [package.metadata.generate-rpm.requires]
+speexdsp = "*"
 pipewire-libs = "*"
 dbus-libs = "*"
 bluez = "*"

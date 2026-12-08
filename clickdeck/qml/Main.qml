@@ -196,11 +196,26 @@ ApplicationWindow {
                         }
                         Label { visible: history.checked; text: (s.events || []).slice(-6).join("\n") || "暂无记录"
                             color: "#626268"; Layout.fillWidth: true; wrapMode: Text.Wrap }
-                        Rectangle { visible: !!audio.source; Layout.fillWidth: true; implicitHeight: 1; color: "#e5e5e7" }
+                        Rectangle { visible: recoveryRow.visible; Layout.fillWidth: true; implicitHeight: 1; color: "#e5e5e7" }
                         SettingRow {
-                            visible: !!audio.source; title: "音频服务"; detail: "麦克风异常时，可松开助理键后重启。"
-                            PageButton { text: "重启遥控器音频"; enabled: !win.working && audio.state === "connected"
-                                onClicked: confirm("restart_audio", "遥控器麦克风会短暂中断。若它原本是默认输入，将在重新连接后恢复。") }
+                            id: recoveryRow
+                            readonly property bool hasBlueman: !!s.canRestartBlueman
+                            readonly property bool withAudio: !!audio.source && audio.state === "connected"
+                            visible: hasBlueman || !!audio.source
+                            title: hasBlueman ? "蓝牙与音频" : "音频服务"
+                            detail: hasBlueman ? "配对确认框或麦克风异常时使用。请先松开助理键。" : "麦克风异常时，可松开助理键后重启。"
+                            PageButton {
+                                objectName: "recoveryButton"
+                                text: recoveryRow.hasBlueman ? (recoveryRow.withAudio ? "重启配对助手和音频" : "重启蓝牙配对助手") : "重启遥控器音频"
+                                enabled: !win.working && (recoveryRow.withAudio || (recoveryRow.hasBlueman &&
+                                         audio.state !== "streaming" && audio.state !== "opening"))
+                                onClicked: {
+                                    if (recoveryRow.hasBlueman)
+                                        controller.restartWithBlueman(recoveryRow.withAudio, s.selected || "")
+                                    else
+                                        confirm("restart_audio", "遥控器麦克风会短暂中断。若它原本是默认输入，将在重新连接后恢复。")
+                                }
+                            }
                         }
                     }
                 }

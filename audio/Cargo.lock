@@ -225,6 +225,7 @@ dependencies = [
  "futures",
  "num_enum",
  "pipewire",
+ "serde_json",
  "tokio",
  "tokio-stream",
  "tracing",

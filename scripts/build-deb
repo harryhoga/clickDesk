@@ -69,7 +69,7 @@ Section: utils
 Priority: optional
 Architecture: $arch
 Maintainer: ClickDeck Contributors <clickdeck@localhost>
-Depends: python3 (>= 3.12), python3-dbus, python3-gi, python3-xlib, python3-evdev, libxi6, xinput, libpipewire-0.3-0, libdbus-1-3, bluez, pulseaudio-utils, fcitx5, fcitx5-modules, libegl1, libgl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-shape0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0, libfontconfig1
+Depends: python3 (>= 3.12), python3-dbus, python3-gi, python3-xlib, python3-evdev, libxi6, xinput, libpipewire-0.3-0, libspeexdsp1, libdbus-1-3, bluez, pulseaudio-utils, fcitx5, fcitx5-modules, libegl1, libgl1, libxkbcommon-x11-0, libxcb-cursor0, libxcb-shape0, libxcb-icccm4, libxcb-image0, libxcb-keysyms1, libxcb-render-util0, libfontconfig1
 Description: 咔嗒遥控器按键与听写设置
  Python 事件桥、Qt Quick 设置界面和 ATVVoice 遥控器麦克风。
 CONTROL

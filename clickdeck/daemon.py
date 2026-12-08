@@ -11,6 +11,7 @@ import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
+from . import blueman
 from .core import Hold, atomic, chord, config_dir, read
 from .pairing import PairingMonitor
 from .native_settings import NativeLearn, NativeSettings
@@ -216,6 +217,7 @@ class Bridge(dbus.service.Object):
     def Snapshot(self):
         _, info = self.target()
         return json.dumps(dict(nativeGesturesOnly=True, pairingStatus=self.pairing.state, bluez_ok=self.bluez_ok, devices=[dict(id=k, **v) for k, v in self.remotes.items()],
+                               canRestartBlueman=bool(blueman.available(self.bus)),
                                canRestoreSource=bool(self.cfg.get("source_restore")), selected=self.address, profile=self.profile, mapping=self.native.describe(), learning=bool(self.learner),
                                learnKey=self.learn_key, learnMessage=self.learn_message,
                                learnRequest=self.learn_request, learnSucceeded=self.learn_succeeded,
@@ -275,7 +277,7 @@ class Bridge(dbus.service.Object):
         try:
             data = json.loads(payload)
             if os.environ.get("XDG_SESSION_TYPE") != "x11" and op not in (
-                "refresh", "select", "mapping", "pause", "undo_source", "end_record"
+                "refresh", "select", "mapping", "pause", "undo_source", "end_record", "denoise", "restart_audio"
             ):
                 raise ValueError("当前会话仅支持环境检查和恢复")
             if self.learner and op not in ("refresh", "cancel_learn"):
@@ -298,6 +300,13 @@ class Bridge(dbus.service.Object):
                 self.learn_key = ""
                 self.learn_message = ""
                 self.refresh()
+            elif op == "denoise":
+                if not self.address or data.get("address") != self.address:
+                    raise ValueError("所选遥控器已变更，请重新设置降噪")
+                enabled, strength = data.get("enabled"), data.get("strength")
+                if type(enabled) is not bool or type(strength) is not int or not 0 <= strength <= 100:
+                    raise ValueError("请选择有效的降噪开关和 0–100% 的强度")
+                self.update_profile(denoise_enabled=enabled, denoise_strength=strength)
             elif op == "record":
                 self.record_owner = sender
                 self.cancel_hold()
@@ -361,6 +370,8 @@ class Bridge(dbus.service.Object):
                     self.learn_message = "已取消检测。"
             elif op == "restart_audio":
                 from .audio_health import restart
+                if data.get("address", self.address) != self.address:
+                    raise ValueError("所选设备已变更，请重新检查")
                 self.cancel_hold()
                 restart(self.bus, self.address)
                 self.report("音频服务已重启，虚拟麦克风已重新连接")

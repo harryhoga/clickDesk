@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 
 use crate::consumer;
-use crate::protocol::types::{AudioFrame, AudioStopReason, CtlEvent, StreamId};
+use crate::protocol::types::{AudioFrame, AudioStartReason, AudioStopReason, CtlEvent, StreamId};
 use crate::protocol::Protocol;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,9 +86,16 @@ pub trait BleDevice: Send {
     fn connection_events(&self) -> BleFut<'_, BleStream<DeviceConnectionEvent>>;
 }
 
+/// 会话按蓝牙通知的顺序清空旧录音、交付本轮的新帧。
+pub trait AudioOutput {
+    fn begin_stream(&mut self);
+    fn end_stream(&mut self) {}
+    fn write_frame(&mut self, frame: AudioFrame) -> impl std::future::Future<Output = ()> + Send;
+}
+
 /// Configuration and channels for a session.
-pub struct SessionConfig<'a> {
-    pub audio_tx: mpsc::Sender<AudioFrame>,
+pub struct SessionConfig<'a, A> {
+    pub audio_tx: A,
     pub timeouts: &'a SessionTimeouts,
     pub command_rx: Option<&'a mut mpsc::Receiver<ExternalCommand>>,
     pub state_tx: Option<&'a tokio::sync::watch::Sender<State>>,
@@ -112,10 +119,10 @@ pub async fn run_session(
     ble: &(impl BleDevice + ?Sized),
     protocol: &mut dyn Protocol,
     streams: BleStreams,
-    config: SessionConfig<'_>,
+    config: SessionConfig<'_, impl AudioOutput + Send>,
 ) -> Result<()> {
     let SessionConfig {
-        audio_tx,
+        mut audio_tx,
         timeouts,
         mut command_rx,
         state_tx,
@@ -136,14 +143,18 @@ pub async fn run_session(
         }
     };
 
+    let mut synced_before_start = false;
+
     // Helper: reset session state after mic close. Used in multiple `tokio::select!`
     // match arms where the pattern (set state → Connected, clear seq/stream_id) repeats.
     // Inlines `set_state` logic to avoid borrow conflicts.
     macro_rules! close_mic_reset {
         ($state:ident, $last_seq:ident, $current_stream_id:ident) => {
+            audio_tx.end_stream();
             set_state(State::Connected, &mut $state);
             $last_seq = None;
             $current_stream_id = None;
+            synced_before_start = false;
         };
     }
 
@@ -196,6 +207,13 @@ pub async fn run_session(
                     }
                     CtlEvent::AudioStart { reason, codec, stream_id } => {
                         tracing::info!("AUDIO_START (reason={:?}, codec={:?}, stream_id={:?})", reason, codec, stream_id);
+                        if current_stream_id != Some(stream_id) {
+                            audio_tx.begin_stream();
+                            if !synced_before_start && reason == AudioStartReason::HoldToTalk {
+                                protocol.begin_hold(codec);
+                            }
+                        }
+                        synced_before_start = false;
                         // Remote resets its sequence counter on every AUDIO_START
                         last_seq = None;
                         current_stream_id = Some(stream_id);
@@ -225,6 +243,7 @@ pub async fn run_session(
                     }
                     CtlEvent::AudioSync(ref sync) => {
                         tracing::debug!("AUDIO_SYNC: {:?}", sync);
+                        synced_before_start = state != State::Streaming;
                         protocol.on_audio_sync(sync);
                     }
                     CtlEvent::CapsResp(caps) => {
@@ -264,9 +283,7 @@ pub async fn run_session(
                         }
                         last_seq = Some(frame.seq);
 
-                        if audio_tx.send(frame).await.is_err() {
-                            tracing::warn!("audio frame dropped: receiver channel full or closed");
-                        }
+                        audio_tx.write_frame(frame).await;
                     }
                 }
             }
@@ -381,6 +398,14 @@ mod tests {
     use tokio::sync::mpsc as tokio_mpsc;
     use tokio::sync::Mutex;
     use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    impl AudioOutput for mpsc::Sender<AudioFrame> {
+        fn begin_stream(&mut self) {}
+
+        async fn write_frame(&mut self, frame: AudioFrame) {
+            let _ = self.send(frame).await;
+        }
+    }
 
     /// Mock BLE device for testing the ATVV state machine.
     struct MockBleDevice {
@@ -525,6 +550,63 @@ mod tests {
     const CTL_AUDIO_START: u8 = 0x04;
     const CTL_START_SEARCH: u8 = 0x08;
     const CTL_AUDIO_STOP: u8 = 0x00;
+
+    #[tokio::test]
+    async fn consecutive_holds_start_clean_and_honor_remote_sync() {
+        for (declared, delivered) in [(240, 240), (247, 128), (160, 160)] {
+            check_consecutive_holds(declared, delivered).await;
+        }
+    }
+
+    async fn check_consecutive_holds(declared_size: u16, packet_size: usize) {
+        let (device, ctrl) = mock_device();
+        let (audio_tx, mut audio_rx) = tokio_mpsc::channel(8);
+        let (state_tx, mut state_rx) = tokio::sync::watch::channel(State::Connected);
+        let streams = BleStreams {
+            ctl: device.ctl_notifications().await.unwrap(),
+            rx: device.rx_notifications().await.unwrap(),
+            events: device.connection_events().await.unwrap(),
+        };
+        let caps = Capabilities {
+            version: ProtocolVersion::V1_0,
+            codecs: Codecs::ADPCM_16KHZ,
+            interaction_model: InteractionModel::HoldToTalk,
+            audio_frame_size: AudioFrameSize(declared_size),
+        };
+        let (mut protocol, _) = crate::protocol::create_protocol(&caps).unwrap();
+        let session = tokio::spawn(async move {
+            run_session(&device, &mut *protocol, streams, SessionConfig {
+                audio_tx,
+                timeouts: &SessionTimeouts { frame_timeout: Duration::ZERO, keepalive: Duration::ZERO },
+                command_rx: None,
+                state_tx: Some(&state_tx),
+                consumer_rx: None,
+                mic_on_demand: false,
+            }).await
+        });
+
+        let timeout = Duration::from_secs(1);
+        for expected in [0, 0, 500, 0] {
+            if expected == 500 {
+                // 遥控器在开始前发来预测值 500、步长索引 0。
+                ctrl.ctl_tx.send(vec![0x0A, 0x02, 0, 0, 0x01, 0xF4, 0]).unwrap();
+            }
+            // 即使遥控器重复使用同一流编号，松手后再按也是新的一轮。
+            ctrl.ctl_tx.send(vec![CTL_AUDIO_START, 0x03, 0x02, 1]).unwrap();
+            assert!(wait_for_state(&mut state_rx, State::Streaming, timeout).await);
+            ctrl.rx_tx.send(vec![0; packet_size]).unwrap();
+            let first = time::timeout(timeout, audio_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(first.samples, vec![expected; 2 * packet_size]);
+
+            ctrl.rx_tx.send(vec![0x77; packet_size]).unwrap();
+            let loud = time::timeout(timeout, audio_rx.recv()).await.unwrap().unwrap();
+            assert_eq!(loud.samples.last(), Some(&i16::MAX));
+            ctrl.ctl_tx.send(vec![CTL_AUDIO_STOP, 0x02]).unwrap();
+            assert!(wait_for_state(&mut state_rx, State::Connected, timeout).await);
+        }
+        ctrl.event_tx.send(DeviceConnectionEvent::Disconnected).unwrap();
+        session.await.unwrap().unwrap();
+    }
 
     // ── Test 1: Frame timeout reset regression ──────────────────────────
 

@@ -6,6 +6,11 @@ ColumnLayout {
     id: voice
     required property var app
     readonly property bool hasMic: !!app.audio.source && (app.s.sources || []).indexOf(app.audio.source) >= 0
+    readonly property bool denoiseEnabled: app.profile.denoise_enabled === true
+    readonly property int denoiseStrength: app.profile.denoise_strength ?? 50
+    function saveDenoise(enabled, strength) {
+        app.act("denoise", {address: app.s.selected, enabled: enabled, strength: Math.round(strength)})
+    }
     Layout.fillWidth: true
     spacing: 10
     GridLayout {
@@ -46,6 +51,40 @@ ColumnLayout {
                     PageButton { text: "录入快捷键"; enabled: !!app.s.selected && !app.working; onClicked: app.capture("voice") } }
                 PageButton { visible: app.profile.previous !== undefined; text: "恢复上次快捷键"; enabled: !app.working; onClicked: app.act("undo_shortcut") }
             }
+        }
+    }
+    SectionTitle { text: "麦克风降噪" }
+    Panel {
+        SettingRow {
+            title: "遥控器降噪"; detail: "减轻持续的底噪，下次按住助理键时生效。"
+            SettingSwitch {
+                objectName: "denoiseToggle"; Accessible.name: "遥控器降噪"
+                checked: voice.denoiseEnabled
+                enabled: !!app.s.selected && !app.working
+                onToggled: {
+                    checked = Qt.binding(() => voice.denoiseEnabled)
+                    voice.saveDenoise(!voice.denoiseEnabled, voice.denoiseStrength)
+                }
+            }
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            enabled: !!app.s.selected && voice.denoiseEnabled && !app.working
+            Label { text: "强度" }
+            Slider {
+                id: strengthSlider
+                objectName: "denoiseStrength"; Accessible.name: "降噪强度"
+                Layout.fillWidth: true; from: 0; to: 100; stepSize: 5
+                snapMode: Slider.SnapAlways
+                value: voice.denoiseStrength
+                function commit() {
+                    if (enabled && Math.round(value) !== voice.denoiseStrength)
+                        voice.saveDenoise(true, value)
+                }
+                onPressedChanged: if (!pressed) commit()
+                onMoved: if (!pressed) commit()
+            }
+            Label { text: Math.round(strengthSlider.value) + "%"; horizontalAlignment: Text.AlignRight; Layout.preferredWidth: 46 }
         }
     }
     SectionTitle { text: "听写测试" }

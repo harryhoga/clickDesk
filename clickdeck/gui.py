@@ -5,6 +5,7 @@ import dbus
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Property, QTimer, QUrl, Signal, Slot, Qt
@@ -12,6 +13,7 @@ from PySide6.QtDBus import QDBusConnection, QDBusMessage, QDBusPendingCallWatche
 from PySide6.QtGui import QGuiApplication, QIcon, QWindow
 from PySide6.QtQml import QQmlApplicationEngine
 
+from . import blueman
 from .core import MEDIA, SPECIAL, atomic
 from .gestures import actions_from
 from .keycodes import BY_CODE, LABELS
@@ -24,6 +26,7 @@ class Model(QObject):
     extendedPressed = Signal(str)
     actionFailed = Signal(str)
     busyChanged = Signal()
+    bluemanFinished = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -34,6 +37,8 @@ class Model(QObject):
         self.pending = False
         self.loading = False
         self.dirty = False
+        self.recovery = {}
+        self.bluemanFinished.connect(self.finishBlueman)
 
     @Property("QVariantMap", notify=changed)
     def snapshot(self):
@@ -89,6 +94,47 @@ class Model(QObject):
             self.feedback.emit(str(result or error or "已完成"))
             self.refresh()
         self.call("Action", [op, payload], done)
+
+    @Slot(bool, str)
+    def restartWithBlueman(self, with_audio, address):
+        if self.pending:
+            return
+        self.pending = True
+        self.busyChanged.emit()
+        self.recovery = {"蓝牙配对助手": None}
+        if with_audio:
+            self.recovery["遥控器音频"] = None
+            self.call("Action", ["restart_audio", json.dumps({"address": address})],
+                      lambda result, error: self.finishRecovery("遥控器音频", str(result or error or "")))
+
+        def restart_applet():
+            # 桌面助手独立重启，等待其退出期间后台仍可处理按键释放。
+            try:
+                bus = dbus.SessionBus(private=True)
+                try:
+                    blueman.restart(bus)
+                finally:
+                    bus.close()
+            except Exception as exc:
+                self.bluemanFinished.emit(str(exc))
+            else:
+                self.bluemanFinished.emit("")
+
+        threading.Thread(target=restart_applet, daemon=False).start()
+
+    @Slot(str)
+    def finishBlueman(self, error):
+        self.finishRecovery("蓝牙配对助手", error)
+
+    def finishRecovery(self, component, error):
+        self.recovery[component] = error
+        if None in self.recovery.values():
+            return
+        self.pending = False
+        self.busyChanged.emit()
+        self.feedback.emit("；".join(f"{name}重启失败：{message}" if message else f"{name}已重启"
+                                    for name, message in self.recovery.items()))
+        self.refresh()
 
     @Slot(str)
     def launch(self, target):

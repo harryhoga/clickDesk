@@ -4,6 +4,7 @@ mod adpcm;
 mod atvv;
 mod ble;
 mod consumer;
+mod denoise;
 #[cfg(feature = "dbus")]
 mod dbus;
 mod protocol;
@@ -20,9 +21,6 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Delay between retries when discovering ATVV devices.
 const DISCOVERY_RETRY_DELAY: Duration = Duration::from_secs(5);
 
-/// Capacity of the async channel between the ATVV session and the decoder task.
-const DECODER_CHANNEL_CAPACITY: usize = 64;
-
 #[derive(Parser)]
 #[command(name = "atvvoice", about = "ATVVoice - BLE voice remote microphone daemon")]
 struct Cli {
@@ -33,6 +31,10 @@ struct Cli {
     /// BlueZ adapter name (default: auto-detect)
     #[arg(short, long)]
     adapter: Option<String>,
+
+    /// 咔嗒配置文件，每次开始录音时读取当前遥控器的降噪设置。
+    #[arg(long)]
+    settings: Option<std::path::PathBuf>,
 
     /// Audio gain in dB (default: 20)
     #[arg(short, long, default_value = "20")]
@@ -391,9 +393,8 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("Negotiated protocol: {} ({:?}, {}Hz)", session_protocol.version(), codec, codec.sample_rate());
 
             let sample_rate = codec.sample_rate();
-            let (frame_tx, mut frame_rx) =
-                tokio::sync::mpsc::channel::<protocol::types::AudioFrame>(DECODER_CHANNEL_CAPACITY);
-            let (pcm_tx, pcm_rx) = std::sync::mpsc::channel::<Vec<i16>>();
+            let audio = std::sync::Arc::new(pw::PcmBuffer::new());
+            let pw_audio = audio.clone();
             let (pw_shutdown_tx, pw_shutdown_rx) =
                 pipewire::channel::channel::<pw::Shutdown>();
 
@@ -408,8 +409,7 @@ async fn main() -> anyhow::Result<()> {
             let pw_desc = node_description.clone();
             let pw_thread = std::thread::spawn(move || {
                 if let Err(e) = pw::run_pw_source(
-                    pcm_rx,
-                    gain,
+                    pw_audio,
                     sample_rate,
                     &pw_name,
                     &pw_desc,
@@ -420,24 +420,13 @@ async fn main() -> anyhow::Result<()> {
                 }
             });
 
-            // Post-processing task: Protocol already decoded the audio,
-            // so we just apply declip/lowpass/gain and forward PCM.
-            let decoder_handle = tokio::spawn(async move {
-                while let Some(frame) = frame_rx.recv().await {
-                    let mut samples = frame.samples;
-                    adpcm::declip(&mut samples);
-                    adpcm::lowpass(&mut samples);
-                    let _ = pcm_tx.send(samples);
-                }
-            });
-
             let session_result = tokio::select! {
                 result = atvv::run_session(
                     &ble_device,
                     &mut *session_protocol,
                     streams,
                     atvv::SessionConfig {
-                        audio_tx: frame_tx,
+                        audio_tx: pw::RemoteAudio::new(audio, gain, sample_rate, cli.settings.as_deref(), device.address().to_string()),
                         timeouts: &timeouts,
                         command_rx: {
                             #[cfg(feature = "dbus")]
@@ -461,11 +450,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             };
 
-            // Tear down audio pipeline: frame_tx was moved into run_session and
-            // is now dropped, so the decoder task's recv() returns None and it
-            // finishes naturally. Await it for a clean shutdown instead of aborting.
             let _ = pw_shutdown_tx.send(pw::Shutdown);
-            let _ = decoder_handle.await;
             if let Err(panic) = pw_thread.join() {
                 tracing::error!("PipeWire thread panicked: {panic:?}");
             }

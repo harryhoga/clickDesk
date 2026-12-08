@@ -25,7 +25,8 @@ def main():
         from .platform import devices, audio
         if audio(dbus.SessionBus()):
             parser.exit(1, "已有 ATVVoice 实例运行，请直接选择其音源。\n")
-        config = read(config_dir() / "config.json", {})
+        settings = config_dir() / "config.json"
+        config = read(settings, {})
         address = config.get("selected")
         if address not in devices():
             parser.exit(1, "请先在设备页选择已配对的遥控器\n")
@@ -34,7 +35,7 @@ def main():
         if not binary:
             parser.exit(1, "请先构建或安装 clickdeck-audio\n")
         # 仅对此机型随附的 v0.2.0 修正版使用已验证的超时兼容参数。
-        os.execv(binary, [binary, "-d", address, "--frame-timeout", "0"])
+        os.execv(binary, [binary, "-d", address, "--frame-timeout", "0", "--settings", str(settings)])
     elif args.status:
         import dbus
         from .platform import devices, audio, current_engine, unit, UNIT

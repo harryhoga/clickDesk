@@ -33,6 +33,9 @@ pub trait Protocol: Send {
     /// Returns None if the frame is invalid/wrong size.
     fn decode_audio(&mut self, data: &[u8]) -> Option<AudioFrame>;
 
+    /// 新一轮按住说话开始，且遥控器尚未提供本轮的同步状态。
+    fn begin_hold(&mut self, _codec: Codec) {}
+
     /// Handle AUDIO_SYNC (update internal decoder state).
     fn on_audio_sync(&mut self, sync: &AudioSyncData);
 }

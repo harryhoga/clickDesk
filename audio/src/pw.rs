@@ -1,14 +1,16 @@
 //! PipeWire virtual audio source.
 //!
-//! Runs on a dedicated OS thread (not tokio-compatible). Receives decoded PCM
-//! frames via [`std::sync::mpsc`] and pushes them to PipeWire as a virtual
-//! microphone source.
+//! 蓝牙线程写入有容量上限的 PCM 队列，PipeWire 线程按需取样。
 //!
 //! Uses `MainLoopRc` so the shutdown handler can clone the mainloop reference,
 //! and normal Rust drop order handles teardown after `mainloop.run()` returns.
 
 use std::io;
-use std::sync::mpsc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use crate::atvv::AudioOutput;
+use crate::protocol::types::AudioFrame;
 
 use pipewire::context::ContextRc;
 use pipewire::keys;
@@ -28,19 +30,119 @@ const CHANNELS: u32 = 1;
 /// Size of one sample in bytes (i16 = 2 bytes).
 const SAMPLE_SIZE: usize = std::mem::size_of::<i16>();
 
+// 与原来的 PipeWire 待播放窗口相同，16 kHz 时最多保留半秒。
+const MAX_PENDING: usize = 8000;
+
+struct Pending {
+    samples: VecDeque<i16>,
+    dropped: usize,
+}
+
+pub struct PcmBuffer {
+    pending: Mutex<Pending>,
+}
+
+impl PcmBuffer {
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(Pending {
+                samples: VecDeque::with_capacity(MAX_PENDING),
+                dropped: 0,
+            }),
+        }
+    }
+
+    fn push(&self, samples: &[i16]) {
+        let mut pending = self.pending.lock().unwrap();
+        let overflow = (pending.samples.len() + samples.len()).saturating_sub(MAX_PENDING);
+        let discard_old = overflow.min(pending.samples.len());
+        pending.samples.drain(..discard_old);
+        pending.samples.extend(&samples[overflow - discard_old..]);
+        pending.dropped = pending.dropped.saturating_add(overflow);
+    }
+
+    fn fill(&self, output: &mut [u8]) -> usize {
+        // 实时回调不等锁，生产者正在写入时本次输出静音，稍后再取样。
+        let Ok(mut pending) = self.pending.try_lock() else {
+            output.fill(0);
+            return 0;
+        };
+        let count = (output.len() / SAMPLE_SIZE).min(pending.samples.len());
+        for (sample, dst) in pending.samples.drain(..count).zip(output.chunks_exact_mut(SAMPLE_SIZE)) {
+            dst.copy_from_slice(&sample.to_le_bytes());
+        }
+        output[count * SAMPLE_SIZE..].fill(0);
+        std::mem::take(&mut pending.dropped)
+    }
+}
+
+pub struct RemoteAudio<'a> {
+    buffer: Arc<PcmBuffer>,
+    gain_linear: f32,
+    rate: u32,
+    settings: Option<&'a std::path::Path>,
+    address: String,
+    filter: Option<crate::denoise::Denoiser>,
+}
+
+impl<'a> RemoteAudio<'a> {
+    pub fn new(buffer: Arc<PcmBuffer>, gain: f32, rate: u32, settings: Option<&'a std::path::Path>, address: String) -> Self {
+        Self { buffer, gain_linear: 10f32.powf(gain / 20.0), rate, settings, address, filter: None }
+    }
+}
+
+impl AudioOutput for RemoteAudio<'_> {
+    fn begin_stream(&mut self) {
+        {
+            let mut pending = self.buffer.pending.lock().unwrap();
+            pending.samples.clear();
+            pending.dropped = 0;
+        }
+        let strength = self.settings.map_or(0, |p| crate::denoise::strength(p, &self.address));
+        self.filter = crate::denoise::Denoiser::new(self.rate, strength);
+        if strength > 0 && self.filter.is_none() {
+            tracing::warn!("降噪初始化失败，本次使用原声");
+        }
+    }
+
+    async fn write_frame(&mut self, mut frame: AudioFrame) {
+        crate::adpcm::declip(&mut frame.samples);
+        crate::adpcm::lowpass(&mut frame.samples);
+        if let Some(filter) = &mut self.filter {
+            let gain = self.gain_linear;
+            let buffer = &self.buffer;
+            filter.process(&frame.samples, |samples| {
+                crate::adpcm::apply_gain_linear(samples, gain);
+                buffer.push(samples);
+            });
+        } else {
+            crate::adpcm::apply_gain_linear(&mut frame.samples, self.gain_linear);
+            self.buffer.push(&frame.samples);
+        }
+    }
+
+    fn end_stream(&mut self) {
+        if let Some(filter) = self.filter.take() {
+            filter.finish(|samples| {
+                crate::adpcm::apply_gain_linear(samples, self.gain_linear);
+                self.buffer.push(samples);
+            });
+        }
+    }
+}
+
 /// Signal to shut down the PipeWire source cleanly.
 #[derive(Debug)]
 pub struct Shutdown;
 
 /// Run the PipeWire audio source on the current thread (blocking).
 ///
-/// Reads decoded PCM frames from `audio_rx` and pushes them to PipeWire as a
+/// Reads decoded PCM frames from `audio` and pushes them to PipeWire as a
 /// virtual microphone. Returns when `shutdown_rx` receives a [`Shutdown`] message.
 ///
 /// Call from a dedicated `std::thread::spawn`.
 pub fn run_pw_source(
-    audio_rx: mpsc::Receiver<Vec<i16>>,
-    gain_db: f32,
+    audio: Arc<PcmBuffer>,
     sample_rate: u32,
     node_name: &str,
     node_description: &str,
@@ -87,16 +189,6 @@ pub fn run_pw_source(
     // Give the shutdown handler a reference to the stream.
     *stream_slot.borrow_mut() = Some(stream.clone());
 
-    // Buffer of pending PCM samples not yet consumed by PipeWire callbacks.
-    let pending: std::cell::RefCell<Vec<i16>> = std::cell::RefCell::new(Vec::new());
-
-    // Precompute linear gain multiplier outside the RT callback to avoid
-    // recomputing powf() on every frame.
-    let gain_linear = 10f32.powf(gain_db / 20.0);
-
-    /// Maximum pending samples before overflow truncation (~500ms at 16kHz).
-    const MAX_PENDING: usize = 8000;
-
     // Track our PipeWire node ID once the stream reaches Paused/Streaming.
     let our_node_id: std::rc::Rc<std::cell::Cell<u32>> =
         std::rc::Rc::new(std::cell::Cell::new(u32::MAX));
@@ -122,29 +214,6 @@ pub fn run_pw_source(
             }
         })
         .process(move |stream: &Stream, _| {
-            // NOTE: Vec operations (extend, drain) allocate inside this RT callback.
-            // At ~30 fps with 257 samples/frame, allocation pressure is negligible
-            // and not a real-time concern for voice audio rates.
-            let mut buf = pending.borrow_mut();
-
-            loop {
-                match audio_rx.try_recv() {
-                    Ok(mut frame) => {
-                        crate::adpcm::apply_gain_linear(&mut frame, gain_linear);
-                        buf.extend_from_slice(&frame);
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
-                }
-            }
-
-            // Bound pending buffer to prevent unbounded growth under backpressure.
-            if buf.len() > MAX_PENDING {
-                let dropped = buf.len() - MAX_PENDING;
-                buf.drain(..dropped);
-                tracing::warn!("audio buffer overflow: dropped {dropped} samples");
-            }
-
             let Some(mut pw_buf) = stream.dequeue_buffer() else {
                 return;
             };
@@ -166,24 +235,9 @@ pub fn run_pw_source(
                 buf_capacity
             };
 
-            let available = buf.len().min(max_samples);
-
-            // Copy i16 samples to the output buffer as little-endian bytes.
-            for (src, dst) in buf
-                .iter()
-                .take(available)
-                .zip(slice.chunks_exact_mut(SAMPLE_SIZE))
-            {
-                dst.copy_from_slice(&src.to_le_bytes());
-            }
-
-            // Zero remaining buffer bytes (silence).
-            let silence_start = available * SAMPLE_SIZE;
-            let silence_end = max_samples * SAMPLE_SIZE;
-            slice[silence_start..silence_end].fill(0);
-
-            if available > 0 {
-                buf.drain(..available);
+            let dropped = audio.fill(&mut slice[..max_samples * SAMPLE_SIZE]);
+            if dropped > 0 {
+                tracing::warn!("audio buffer overflow: dropped {dropped} samples");
             }
 
             let chunk = pw_data.chunk_mut();
@@ -224,7 +278,7 @@ pub fn run_pw_source(
     )?;
 
     tracing::info!(
-        "PipeWire source running ({}kHz S16LE mono, gain={gain_db}dB)",
+        "PipeWire source running ({}kHz S16LE mono)",
         sample_rate / 1000
     );
 
@@ -422,4 +476,65 @@ pub fn run_pw_source(
 
     tracing::info!("PipeWire source stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+
+    #[test]
+    fn new_stream_discards_previous_unread_audio() {
+        let audio = Arc::new(PcmBuffer::new());
+        for _ in 0..300 {
+            audio.push(&[17; 480]);
+        }
+        RemoteAudio::new(audio.clone(), 0.0, 16000, None, String::new()).begin_stream();
+        audio.push(&[3, -7]);
+        let mut output = [0xff; 8];
+        assert_eq!(audio.fill(&mut output), 0);
+        assert_eq!(output, [3, 0, 249, 255, 0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn denoise_settings_are_per_device_and_reloaded_on_next_press() {
+        let path = std::env::temp_dir().join(format!("clickdeck-filter-test-{}.json", std::process::id()));
+        let audio = Arc::new(PcmBuffer::new());
+        let mut producer = RemoteAudio::new(audio.clone(), 0.0, 16000, Some(&path), "A".into());
+        let frame = AudioFrame {
+            seq: 0, codec: crate::protocol::types::Codec::Adpcm16kHz, samples: vec![700; 219],
+        };
+        for (config, enabled) in [
+            (r#"{"profiles":{"B":{"denoise_enabled":true}}}"#, false),
+            (r#"{"profiles":{"A":{"denoise_enabled":true,"denoise_strength":70}}}"#, true),
+            (r#"{"profiles":{"A":{"denoise_enabled":false,"denoise_strength":70}}}"#, false),
+        ] {
+            std::fs::write(&path, config).unwrap();
+            producer.begin_stream();
+            assert_eq!(producer.filter.is_some(), enabled);
+            producer.write_frame(frame.clone()).await;
+            producer.end_stream();
+            let pending = audio.pending.lock().unwrap();
+            assert_eq!(pending.samples.len(), frame.samples.len());
+            assert_eq!(pending.samples.iter().all(|&s| s == 700), !enabled);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn suspended_reader_retains_only_the_latest_samples_in_order() {
+        let audio = PcmBuffer::new();
+        let samples: Vec<i16> = (0..MAX_PENDING as i16 + 5).collect();
+        audio.push(&[42; 12]);
+        audio.push(&samples);
+        audio.push(&[90, 91]);
+        let mut output = vec![0; MAX_PENDING * SAMPLE_SIZE];
+        assert_eq!(audio.fill(&mut output), 19);
+        let decoded: Vec<_> = output.chunks_exact(2)
+            .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
+            .collect();
+        assert_eq!(&decoded[..MAX_PENDING - 2], &samples[7..]);
+        assert_eq!(&decoded[MAX_PENDING - 2..], &[90, 91]);
+        assert_eq!(audio.fill(&mut output), 0);
+        assert!(output.iter().all(|&byte| byte == 0));
+    }
 }
