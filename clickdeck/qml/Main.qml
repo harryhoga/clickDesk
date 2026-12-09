@@ -200,7 +200,8 @@ ApplicationWindow {
                         SettingRow {
                             id: recoveryRow
                             readonly property bool hasBlueman: !!s.canRestartBlueman
-                            readonly property bool withAudio: !!audio.source && audio.state === "connected"
+                            readonly property bool withAudio: !!audio.source && (audio.state === "connected" ||
+                                      (audio.state === "disconnected" && !!current.connected))
                             visible: hasBlueman || !!audio.source
                             title: hasBlueman ? "蓝牙与音频" : "音频服务"
                             detail: hasBlueman ? "配对确认框或麦克风异常时使用。请先松开助理键。" : "麦克风异常时，可松开助理键后重启。"

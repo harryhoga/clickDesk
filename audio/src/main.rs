@@ -87,32 +87,36 @@ fn sanitize_name(s: &str) -> String {
     result.trim_matches('-').to_string()
 }
 
-/// Wait for device to be connected, using event stream if possible.
-async fn ensure_connected(device: &bluer::Device) {
-    match device.is_connected().await {
-        Ok(true) => return,
-        Err(e) => tracing::warn!("is_connected() failed, assuming disconnected: {e}"),
-        _ => {}
+/// 已配对时按地址选择适配器，优先使用实际连接着遥控器的那一个。
+async fn select_adapter(session: &bluer::Session, name: Option<&str>, target: Option<bluer::Address>)
+    -> bluer::Result<bluer::Adapter>
+{
+    if let Some(name) = name {
+        return session.adapter(name);
     }
-    tracing::info!("Waiting for device to connect...");
-    if let Ok(mut events) = device.events().await {
-        while let Some(event) = futures::StreamExt::next(&mut events).await {
-            if let bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Connected(true)) =
-                event
-            {
-                return;
+    if let Some(address) = target {
+        let mut known = None;
+        for name in session.adapter_names().await? {
+            let adapter = session.adapter(&name)?;
+            match adapter.device(address)?.is_connected().await {
+                Ok(true) => return Ok(adapter),
+                Ok(false) if known.is_none() => known = Some(adapter),
+                _ => {}
             }
         }
-    }
-    // Fallback: poll
-    loop {
-        tokio::time::sleep(RETRY_DELAY).await;
-        match device.is_connected().await {
-            Ok(true) => return,
-            Err(e) => tracing::warn!("is_connected() poll failed: {e}"),
-            _ => {}
+        if let Some(adapter) = known {
+            return Ok(adapter);
         }
     }
+    session.default_adapter().await
+}
+
+/// 设备路径消失时交给外层重新发现，正常待机时继续等待。
+async fn ensure_connected(device: &bluer::Device) -> bluer::Result<()> {
+    while !device.is_connected().await? {
+        tokio::time::sleep(RETRY_DELAY).await;
+    }
+    Ok(())
 }
 
 /// Check if an error indicates the device is locked by another instance.
@@ -209,12 +213,6 @@ async fn main() -> anyhow::Result<()> {
 
     // Connect to BlueZ
     let session = bluer::Session::new().await?;
-    let adapter = match &cli.adapter {
-        Some(name) => session.adapter(name)?,
-        None => session.default_adapter().await?,
-    };
-    tracing::info!("Using adapter: {}", adapter.name());
-
     let filter_addr: Option<bluer::Address> = cli
         .device
         .map(|s| s.parse().context("failed to parse device address"))
@@ -234,7 +232,11 @@ async fn main() -> anyhow::Result<()> {
         let excluded_vec: Vec<bluer::Address> = excluded_addrs.iter().copied().collect();
         let device = loop {
             tokio::select! {
-                result = ble::find_atvv_device(&adapter, filter_addr, &excluded_vec) => {
+                result = async {
+                    let adapter = select_adapter(&session, cli.adapter.as_deref(), filter_addr).await?;
+                    tracing::info!("Using adapter: {}", adapter.name());
+                    ble::find_atvv_device(&adapter, filter_addr, &excluded_vec).await
+                } => {
                     match result {
                         Ok(device) => break device,
                         Err(e) => {
@@ -251,7 +253,13 @@ async fn main() -> anyhow::Result<()> {
         };
 
         tokio::select! {
-            _ = ensure_connected(&device) => {}
+            result = ensure_connected(&device) => {
+                if let Err(e) = result {
+                    tracing::warn!("设备路径已失效，重新查找：{e}");
+                    tokio::time::sleep(RETRY_DELAY).await;
+                    continue 'discover;
+                }
+            }
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("Shutting down");
                 return Ok(());
@@ -272,6 +280,9 @@ async fn main() -> anyhow::Result<()> {
                                 "Failed to resolve characteristics ({e}), retrying in 2s..."
                             );
                             tokio::time::sleep(RETRY_DELAY).await;
+                            if device.is_connected().await.is_err() {
+                                continue 'discover;
+                            }
                         }
                     }
                 }
@@ -373,6 +384,9 @@ async fn main() -> anyhow::Result<()> {
                                 tracing::info!("Shutting down");
                                 break 'discover;
                             }
+                        }
+                        if device.is_connected().await.is_err() {
+                            continue 'discover;
                         }
                         continue;
                     }
@@ -482,7 +496,12 @@ async fn main() -> anyhow::Result<()> {
 
             // Wait for device to reconnect (C1: interruptible by ctrl+c)
             tokio::select! {
-                _ = ensure_connected(&device) => {
+                result = ensure_connected(&device) => {
+                    if let Err(e) = result {
+                        tracing::warn!("重连时设备路径已失效，重新查找：{e}");
+                        tokio::time::sleep(RETRY_DELAY).await;
+                        continue 'discover;
+                    }
                     tracing::info!("Device reconnected");
                 }
                 _ = tokio::signal::ctrl_c() => {
@@ -505,6 +524,9 @@ async fn main() -> anyhow::Result<()> {
                                     "Failed to re-resolve characteristics ({e}), retrying in 2s..."
                                 );
                                 tokio::time::sleep(RETRY_DELAY).await;
+                                if device.is_connected().await.is_err() {
+                                    continue 'discover;
+                                }
                             }
                         }
                     }

@@ -1,6 +1,6 @@
 """仅对所选音频进程提供可确认的恢复操作。"""
 import time
-from .platform import audio, run, unit
+from .platform import audio, devices, run, unit
 
 
 def owning_unit(pid):
@@ -17,7 +17,8 @@ def restart(bus, address):
     if len(matches) != 1:
         raise ValueError("无法唯一定位所选设备的音频服务")
     old = matches[0]
-    if old["state"] != "connected":
+    if old["state"] != "connected" and not (
+            old["state"] == "disconnected" and devices().get(address, {}).get("connected")):
         raise ValueError("请连接遥控器并松开助理键后重试")
     service = owning_unit(old["pid"])
     if not service:

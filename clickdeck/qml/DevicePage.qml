@@ -102,7 +102,7 @@ ColumnLayout {
         DeviceTile { title: "按键映射"; iconName: "keys"; action: "配置按键"; detail: app.mappingStatus
             onTriggered: app.navigate(1) }
         DeviceTile { title: "遥控器音频"; iconName: "audio"; action: "音频设置"
-            detail: ({"connected":"音频服务已连接", "streaming":"正在传输语音", "opening":"麦克风开启中", "disconnected":"遥控器已断开"})[app.audio.state] || "尚未连接音频服务"
+            detail: ({"connected":"音频服务已连接", "streaming":"正在传输语音", "opening":"麦克风开启中", "disconnected":app.current.connected ? "蓝牙已连接，音频等待重连" : "遥控器已断开"})[app.audio.state] || "尚未连接音频服务"
             onTriggered: app.navigate(2) }
         DeviceTile { title: "助理键听写"; iconName: "voice"; action: "配置语音"
             detail: device.state.armed ? "按住说话，松开上屏" : "听写已关闭"
