@@ -14,6 +14,8 @@ fn reader_to_stream(
 ) -> Pin<Box<dyn Stream<Item = Vec<u8>> + Send>> {
     Box::pin(futures::stream::unfold(reader, |reader| async move {
         match reader.recv().await {
+            // ATVV 通知至少含一个字节。通知套接字关闭时 recv 可以成功返回零字节。
+            Ok(data) if data.is_empty() => None,
             Ok(data) => Some((data, reader)),
             Err(e) => {
                 tracing::debug!("BLE notification stream ended: {e}");

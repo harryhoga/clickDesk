@@ -188,7 +188,11 @@ pub async fn run_session(
 
     loop {
         tokio::select! {
-            Some(data) = ctl_stream.next() => {
+            packet = ctl_stream.next() => {
+                let Some(data) = packet else {
+                    tracing::info!("助理键通知通道已关闭，重新连接");
+                    break;
+                };
                 if data.is_empty() {
                     continue;
                 }
@@ -261,7 +265,11 @@ pub async fn run_session(
                     }
                 }
             }
-            Some(data) = rx_stream.next() => {
+            packet = rx_stream.next() => {
+                let Some(data) = packet else {
+                    tracing::info!("语音数据通道已关闭，重新连接");
+                    break;
+                };
                 if state == State::Streaming {
                     if let Some(frame) = protocol.decode_audio(&data) {
                         // Reset frame timer on every audio frame
@@ -370,16 +378,11 @@ pub async fn run_session(
                 let _ = ble.write_command(&protocol.mic_close_cmd(sid)).await;
                 close_mic_reset!(state, last_seq, current_stream_id);
             }
-            Some(event) = device_events.next() => {
+            event = device_events.next() => {
                 match event {
-                    DeviceConnectionEvent::Disconnected => {
-                        tracing::info!("Device disconnected");
-                        break;
-                    }
+                    Some(DeviceConnectionEvent::Disconnected) => tracing::info!("Device disconnected"),
+                    None => tracing::info!("设备状态通知已结束，重新连接"),
                 }
-            }
-            else => {
-                tracing::info!("Notification streams ended");
                 break;
             }
         }
@@ -550,6 +553,37 @@ mod tests {
     const CTL_AUDIO_START: u8 = 0x04;
     const CTL_START_SEARCH: u8 = 0x08;
     const CTL_AUDIO_STOP: u8 = 0x00;
+
+    #[tokio::test]
+    async fn a_single_closed_subscription_ends_an_idle_session() {
+        for ended in ["ctl", "rx", "events"] {
+            let (device, ctrl) = mock_device();
+            let streams = BleStreams {
+                ctl: device.ctl_notifications().await.unwrap(),
+                rx: device.rx_notifications().await.unwrap(),
+                events: device.connection_events().await.unwrap(),
+            };
+            match ended {
+                "ctl" => drop(ctrl.ctl_tx),
+                "rx" => drop(ctrl.rx_tx),
+                _ => drop(ctrl.event_tx),
+            }
+            // 其余蓝牙通道和外部命令通道保持打开，模拟未收到断开事件。
+            let (_commands, mut command_rx) = tokio_mpsc::channel(1);
+            let (audio_tx, _audio_rx) = tokio_mpsc::channel(1);
+            let config = SessionConfig {
+                audio_tx,
+                timeouts: &SessionTimeouts { frame_timeout: Duration::ZERO, keepalive: Duration::ZERO },
+                command_rx: Some(&mut command_rx),
+                state_tx: None,
+                consumer_rx: None,
+                mic_on_demand: false,
+            };
+            let mut protocol = ProtocolV04::new();
+            time::timeout(Duration::from_secs(1), run_session(&device, &mut protocol, streams, config))
+                .await.expect("通知结束后必须返回重连循环").unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn consecutive_holds_start_clean_and_honor_remote_sync() {
